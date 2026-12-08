@@ -1,0 +1,1 @@
+/poe:poe execute poe/poe-index/plan.md

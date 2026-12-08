@@ -1,7 +1,7 @@
 ---
 name: poe
 description: Plan, decompose, and execute complex coding or analysis tasks in phases using fresh-context subagents and file-based progress notes. Use when the user explicitly requests staged multi-agent work, context-conscious orchestration, or continuation of an existing phase plan.
-argument-hint: "[plan|grill|split|execute|resume|report|results|analyse|note] [task description or plan path]"
+argument-hint: "[plan|grill|split|execute|resume|report|results|analyse|note|index] [task description or plan path]"
 disable-model-invocation: true
 ---
 
@@ -35,6 +35,8 @@ Be concise. Sacrifice grammar for the sake of concision.
 - `analyse [task | plan-path]`: run analyses one at a time on a task, user picks each next one (see Analyse mode). May write `poe/<slug>/` files, `poe/docs/ANALYSIS_LOG.md`, `poe/docs/all_analysis.html`, and (via workers) notebooks/outputs under the plan's project path; no other implementation files.
 - `analyse catch-up`: catch-up check only (see Catch-up check). May write only `poe/docs/ANALYSIS_LOG.md`, `poe/docs/all_analysis.html`, and `poe:manual` cell tags.
 - `note <text>`: log untracked work in the user's words (see Note mode). May write only `poe/docs/ANALYSIS_LOG.md`, `poe/docs/all_analysis.html`, and `poe:manual` cell tags.
+- `index`: build or refresh the index (root + per-area `CLAUDE.md` files); read `${CLAUDE_SKILL_DIR}/INDEXING.md` before starting and follow it. May write only `poe:index` marker blocks in `CLAUDE.md` files, via `scripts/poe_index.py write`. No task dir; logs copied into the active task if unambiguous, otherwise skipped.
+  Reply: ≤ ~8 bullets, as INDEXING.md says.
 - For small, single-file or tightly coupled changes, recommend doing the work directly instead of forcing subagents. If the user still requests orchestration, comply.
 
 ## Files
@@ -204,7 +206,7 @@ Appended to `poe/docs/ANALYSIS_LOG.md` (create with `# Analysis log` heading if 
 
 ## Logs
 
-At the end of every mode (`plan`, `grill`, `split`, `execute`, `resume`, `report`, `results`, `analyse`, `note`), and whenever execution stops for user input, copy this session's transcripts into the task directory:
+At the end of every mode (`plan`, `grill`, `split`, `execute`, `resume`, `report`, `results`, `analyse`, `note`, `index`), and whenever execution stops for user input, copy this session's transcripts into the task directory:
 
 ```sh
 dest="poe/<short-task-slug>/logs/${CLAUDE_SESSION_ID}"
