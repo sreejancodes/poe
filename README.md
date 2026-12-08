@@ -64,6 +64,7 @@ Plugin skills are namespaced, so the command is `/poe:poe`:
 /poe:poe analyse poe/hpv-orf-analysis/plan.md
 /poe:poe analyse catch-up
 /poe:poe note Plotted ORF lengths per genotype in notebooks/hpv-orf-analysis/orfs.ipynb
+/poe:poe index
 ```
 
 - **Plan** writes `plan.md` from what you asked for, keeping the approach simple and the code human-readable, then stops. Review the file, edit it or ask for changes, and repeat until you are happy with it. If it finds open decisions that only you can make, it switches to grill instead of guessing.
@@ -76,6 +77,7 @@ Plugin skills are namespaced, so the command is `/poe:poe`:
 - **Analyse** runs data analyses one at a time in a Jupyter notebook; you pick each next one. With no plan, or a plan missing analysis fields, it asks you the open decisions first instead of guessing. See [Analysis](#analysis).
 - **Analyse catch-up** finds notebook cells poe did not write and logs them, with your confirmation.
 - **Note** logs analysis you did yourself, in your own words.
+- **Index** writes `CLAUDE.md` files that tell an agent what the project is and where to look, without reading all of it. See [Index](#index).
 
 Use `plan` when the task is clear. Use `grill` when you want to be interviewed, or to challenge a draft plan.
 
@@ -98,6 +100,23 @@ One task can hold both coding and analysis. Use `plan`, `split` and `execute` to
 - **Figure paths** in records and log `Links` are relative to the directory Claude Code was started in; the results page links them relative to `poe/docs/`, so moving figures breaks them.
 
 Record, log entry and notebook rules in full: [`skills/poe/SKILL.md`](skills/poe/SKILL.md).
+
+## Index
+
+`/poe:poe index` builds the **index**: a short root `CLAUDE.md` (what the project is, how to run and test it, conventions, one line per area) plus one `CLAUDE.md` per **area**, a directory too big to read whole (default over ~20 files or ~3k lines, checked at every depth). Smaller directories are described in their parent's file. Works on code and analysis folders.
+
+- **Areas**: proposed from file counts and sizes, with the thresholds shown; you confirm or edit the list before anything is written. Asked again only when the list changes.
+- **Markers**: poe writes only between `<!-- poe:index start hash=… -->` and `<!-- poe:index end -->`, appending the block if the file has none. Text outside the block is never changed.
+- **Incremental**: the root block records the git commit it was built at. Re-running rebuilds only areas changed since then (committed, uncommitted or new files); no changes → "up to date", nothing written. Not a git repo → full rebuild every run. Nothing refreshes it automatically; re-run when you want it current.
+- **Hand edits**: you can edit inside the block. Each block stores a hash, so poe sees the edit; when that area is rebuilt, edits that still match the code are kept and the rest updated, and the reply lists edits kept vs changed. Where your text (inside or outside the block) contradicts the code, poe asks once per contradiction: keep yours or take the index. Areas whose code has not changed are not rebuilt, so their edits stay as they are.
+- **Analysis folders**: each notebook with its question, inputs and outputs; each output (figure, table, intermediate) with the notebook heading or script line that saves it, found by searching save calls. Paths it cannot resolve are shown as `untraced`. Data files are described by name, size and columns only, never read in full. Links `poe/docs/ANALYSIS_LOG.md` and analysis records when present. No paper figure map; add paper labels outside the block if you want them.
+- **Greenfield** (empty or near-empty repo): asks up to three questions (purpose, environment and run commands, planned layout) and writes the root block only. Areas appear on later runs.
+- **Off-limits paths** from your `CLAUDE.md` or instructions are never read; areas under them need your permission.
+- **Stale blocks**: a poe block in a directory no longer listed as an area is reported, not deleted.
+- **Loading**: Claude Code loads a nested `CLAUDE.md` only when the agent works in that subtree, so area detail costs context only when needed. This depends on Claude Code's behaviour; the files are plain Markdown and readable either way.
+- Separate from Claude Code's built-in `/init`, which it does not use or change.
+
+Procedure, worker brief and templates: [`skills/poe/INDEXING.md`](skills/poe/INDEXING.md).
 
 ## Files
 
@@ -140,6 +159,8 @@ It writes `poe/docs/all_analysis.html` (overwriting it) and prints its path. Sam
 
 Tasks created by older versions in `plans/` can be moved with `mv plans/<slug> poe/<slug>`.
 
+`index` writes nothing under `poe/`: its blocks live in `CLAUDE.md` files at the root and in each area directory. Commit them with the code.
+
 ## Thinking text in the report
 
 The report can only show thinking that Claude Code recorded in its transcripts. By default it records none, so each thinking step reads "thinking text not recorded". The overview and each transcript's totals show "thinking recorded: N of M blocks", so you can see whether it was on for a run.
@@ -168,8 +189,10 @@ The `CLAUDE_CODE_AUTO_COMPACT_WINDOW` environment variable takes precedence over
 .claude-plugin/marketplace.json   marketplace listing this repo as the plugin source
 skills/poe/SKILL.md               the /poe:poe orchestrator skill
 skills/poe/GRILLING.md            the interview method used by grill
+skills/poe/INDEXING.md            the procedure and templates used by index
 skills/poe/scripts/poe_report.py  builds report.html for a task
 skills/poe/scripts/poe_results.py builds the results page poe/docs/all_analysis.html
+skills/poe/scripts/poe_index.py   index mechanics: scan, trace, changed areas, marker-block write
 agents/phase-worker.md            the worker subagent
 ```
 

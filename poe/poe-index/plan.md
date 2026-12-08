@@ -30,7 +30,8 @@ New `index` mode: build an **index** (root + nested CLAUDE.md files, see `poe/do
 - Output->writer trace: regex over `.ipynb` code cells and `.py`/`.R` scripts for save calls (`savefig`, `to_csv`, `to_parquet`, `write_h5ad`, `np.save`, `ggsave`, `write.csv`, `saveRDS`, ...) with a string-literal path; heading = nearest preceding markdown `#` heading in the notebook. Non-literal paths → `untraced`.
 - Root block ≤ ~60 lines; area block ≤ ~80 lines. Area template: purpose; key files (1 line each); entry points; where to change common things; tests; gotchas; sub-areas (1 line each). Analysis areas add notebook and output->writer tables.
 - Commit recorded as `<!-- poe:index commit=<sha> -->` inside the root block.
-- Block hash = sha256 of the text between markers, stored in the start marker: `<!-- poe:index start hash=<12 hex> -->`. Missing hash (old/hand-made block) → treated as edited.
+- Block hash = sha256 of the text between markers excluding the commit line, stored in the start marker: `<!-- poe:index start hash=<12 hex> -->`. Missing hash (old/hand-made block) → treated as edited. Commit-only rewrite keeps the stored hash, so a hand-edited root stays flagged edited.
+- Orphan blocks (poe block in a dir no longer an area) are reported only; they don't mark root changed.
 - Org rule respected: workers never read files the user has marked off-limits; areas under such paths need user permission.
 - Existing built-in `/init` untouched.
 
