@@ -3,14 +3,15 @@
 
 Usage: python3 poe_report.py poe/<task-slug>
 
-Three parts: Load reads a task's documents and Claude Code transcripts from
+Three parts: Load reads a task's documents and its transcripts from
 poe/<task-slug>/, Timeline turns them into plain dataclasses, and Render
 writes them as one self-contained poe/<task-slug>/report.html (inline CSS,
 no JavaScript, no external resources). Python 3 standard library only.
 
-The transcript format is undocumented, so every field is read defensively.
-Lines that are not valid JSON, records of unknown type and records without
-the expected fields are skipped and counted, never fatal.
+Transcripts come from Claude Code or from Codex CLI (rollout files); the
+format is detected per file. Both formats are undocumented, so every field is
+read defensively. Lines that are not valid JSON, records of unknown type and
+records without the expected fields are skipped and counted, never fatal.
 """
 
 import argparse
@@ -41,6 +42,16 @@ INTERNAL_RECORD_TYPES = {
 }
 INTERNAL_RECORD_PREFIXES = ("file-history-",)
 
+# Top-level record types of a Codex rollout. A file holding any of them is
+# read as a Codex rollout, any other file as a Claude Code transcript.
+CODEX_RECORD_TYPES = {"session_meta", "turn_context", "response_item", "event_msg"}
+# Codex record types that hold nothing for the report. Ignored, not counted.
+# (world_state lists skills and modes; token_usage_record repeats token_count.)
+CODEX_IGNORED_RECORD_TYPES = {"world_state", "token_usage_record"}
+
+CLAUDE_HARNESS = "Claude Code"
+CODEX_HARNESS = "Codex CLI"
+
 TASK_DOCUMENT_NAMES = ["plan.md", "status.md", "summary.md"]
 TASK_DOCUMENT_FOLDERS = ["phases", "progress", "analysis"]
 
@@ -68,6 +79,7 @@ class Step:
 class Transcript:
     name: str
     actor: str
+    harness: str = CLAUDE_HARNESS
     agent_type: Optional[str] = None
     description: Optional[str] = None
     steps: List[Step] = field(default_factory=list)
@@ -344,11 +356,193 @@ class TimelineBuilder:
             self.transcript.skipped += 1
 
 
+def get_key(mapping, *names):
+    """mapping[name] for the first name that matches a key, ignoring case."""
+    if not isinstance(mapping, dict):
+        return None
+    wanted = {name.lower() for name in names}
+    for key, value in mapping.items():
+        if isinstance(key, str) and key.lower() in wanted:
+            return value
+    return None
+
+
+def codex_output_text(output) -> str:
+    """Flatten a Codex tool output, which is a string or a list of blocks."""
+    if isinstance(output, str):
+        return output
+    if not isinstance(output, list):
+        return json.dumps(output, indent=2, ensure_ascii=False)
+    parts = []
+    for block in output:
+        if isinstance(block, dict) and "text" in block:
+            parts.append(str(block.get("text")))
+        elif isinstance(block, dict):
+            parts.append(f"[{block.get('type', 'unknown')} block]")
+        else:
+            parts.append(str(block))
+    return "\n".join(parts)
+
+
+def codex_arguments_text(arguments) -> str:
+    """Pretty-print a function call's arguments (a JSON string) when they parse."""
+    if not isinstance(arguments, str):
+        return json.dumps(arguments, indent=2, ensure_ascii=False)
+    try:
+        return json.dumps(json.loads(arguments), indent=2, ensure_ascii=False)
+    except ValueError:
+        return arguments
+
+
+class CodexTimelineBuilder(TimelineBuilder):
+    """Turns one Codex rollout's records into Steps and running totals.
+
+    session_meta is read only for the subagent source (role, nickname, path);
+    its other fields (account ids, base instructions) are never kept.
+    event_msg records mostly repeat response_items for the UI, so only
+    token_count and turn_aborted are used; the rest are ignored, not counted.
+    """
+
+    def add_record(self, record: dict) -> None:
+        record_type = record.get("type")
+        payload = record.get("payload")
+        if record_type in CODEX_IGNORED_RECORD_TYPES:
+            return
+        if not isinstance(payload, dict):
+            self.transcript.skipped += 1
+        elif record_type == "session_meta":
+            self.read_session_source(payload.get("source"))
+        elif record_type == "turn_context":
+            model = payload.get("model")
+            if isinstance(model, str) and model:
+                self.transcript.models.add(model)
+        elif record_type == "response_item":
+            self.add_response_item(record, payload)
+        elif record_type == "event_msg":
+            self.add_event(record, payload)
+        else:
+            self.transcript.skipped += 1
+
+    def read_session_source(self, source) -> None:
+        """Set agent type and description from a subagent's spawn source.
+
+        Expected shape: {"subagent": {"thread_spawn": {"agent_role": ..., ...}}};
+        the key casing is not confirmed, so keys are matched ignoring case.
+        """
+        subagent = get_key(source, "subagent", "sub_agent")
+        spawn = get_key(subagent, "thread_spawn", "threadspawn")
+        if not isinstance(spawn, dict):
+            return
+        role = get_key(spawn, "agent_role", "agentrole")
+        nickname = get_key(spawn, "agent_nickname", "agentnickname")
+        agent_path = get_key(spawn, "agent_path", "agentpath")
+        if isinstance(role, str) and role:
+            self.transcript.agent_type = role
+        # The last part of agent_path is the spawn's task name, e.g. phase_1a.
+        if isinstance(agent_path, str) and agent_path.strip("/"):
+            self.transcript.description = agent_path.strip("/").split("/")[-1]
+        elif isinstance(nickname, str) and nickname:
+            self.transcript.description = nickname
+
+    def add_response_item(self, record: dict, payload: dict) -> None:
+        item_type = payload.get("type")
+        if item_type == "message":
+            self.add_message(record, payload)
+        elif item_type == "reasoning":
+            summary = payload.get("summary")
+            text = codex_output_text(summary) if isinstance(summary, list) else ""
+            self.add_step(record, "thinking", text)
+            self.transcript.thinking_blocks += 1
+            if text:
+                self.transcript.thinking_recorded += 1
+        elif item_type == "function_call":
+            self.add_call(record, payload, codex_arguments_text(payload.get("arguments")))
+        elif item_type == "custom_tool_call":
+            self.add_call(record, payload, str(payload.get("input") or ""))
+        elif item_type == "web_search_call":
+            action = payload.get("action")
+            self.add_call(record, {"name": "web_search"}, json.dumps(action, indent=2, ensure_ascii=False))
+        elif item_type in ("function_call_output", "custom_tool_call_output"):
+            self.add_output(record, payload)
+        else:
+            self.transcript.skipped += 1
+
+    def add_message(self, record: dict, payload: dict) -> None:
+        role = payload.get("role")
+        content = payload.get("content")
+        if not isinstance(content, list):
+            self.transcript.skipped += 1
+            return
+        text = codex_output_text(content)
+        if role == "user":
+            self.add_step(record, "user", text)
+        elif role == "developer":
+            self.add_step(record, "system", text)
+        elif role == "assistant":
+            # Codex marks progress updates as phase "commentary".
+            kind = "narration" if payload.get("phase") == "commentary" else "assistant"
+            self.add_step(record, kind, text)
+        else:
+            self.transcript.skipped += 1
+
+    def add_call(self, record: dict, payload: dict, text: str) -> None:
+        call_id = payload.get("call_id")
+        step = self.add_step(record, "tool_call", text, tool_name=payload.get("name"), tool_use_id=call_id)
+        self.transcript.tool_calls += 1
+        if call_id is not None:
+            self.calls_by_id[call_id] = step
+
+    def add_output(self, record: dict, payload: dict) -> None:
+        call_id = payload.get("call_id")
+        call = self.calls_by_id.get(call_id)
+        step = self.add_step(
+            record,
+            "tool_result",
+            codex_output_text(payload.get("output")),
+            tool_name=call.tool_name if call else None,
+            tool_use_id=call_id,
+        )
+        if call is not None:
+            call.result = step
+
+    def add_event(self, record: dict, payload: dict) -> None:
+        event_type = payload.get("type")
+        if event_type == "token_count":
+            self.set_token_totals(payload.get("info"))
+        elif event_type == "turn_aborted":
+            reason = payload.get("reason")
+            self.add_step(record, "system", f"turn aborted: {reason}" if reason else "turn aborted")
+
+    def set_token_totals(self, info) -> None:
+        """Take the rollout's running token totals (each token_count repeats them).
+
+        Codex counts cached input inside input_tokens; it is moved to cache
+        read here so totals add up the same way as for Claude Code.
+        """
+        usage = get_key(info, "total_token_usage")
+        if not isinstance(usage, dict):
+            return
+        cache_read = int(usage.get("cached_input_tokens") or 0)
+        cache_write = int(usage.get("cache_write_input_tokens") or 0)
+        self.transcript.input_tokens = max(int(usage.get("input_tokens") or 0) - cache_read - cache_write, 0)
+        self.transcript.output_tokens = int(usage.get("output_tokens") or 0)
+        self.transcript.cache_read_tokens = cache_read
+        self.transcript.cache_creation_tokens = cache_write
+
+
+def is_codex_rollout(records: List[dict]) -> bool:
+    return any(record.get("type") in CODEX_RECORD_TYPES for record in records)
+
+
 def load_transcript(path: Path, name: str, actor: str) -> Transcript:
     transcript = Transcript(name=name, actor=actor)
     records, bad_lines = read_json_lines(path)
     transcript.skipped += bad_lines
-    builder = TimelineBuilder(transcript)
+    if is_codex_rollout(records):
+        transcript.harness = CODEX_HARNESS
+        builder = CodexTimelineBuilder(transcript)
+    else:
+        builder = TimelineBuilder(transcript)
     for record in records:
         builder.add_record(record)
     return transcript
@@ -363,16 +557,40 @@ def read_meta(path: Path) -> dict:
 
 
 def load_worker(transcript_path: Path) -> Tuple[Transcript, Optional[str]]:
-    """Load a worker transcript; also return the toolUseId from its .meta.json."""
+    """Load a worker transcript; also return the toolUseId from its .meta.json.
+
+    Codex workers have no .meta.json: their type and description come from
+    the rollout itself, and they are linked to their spawn call later.
+    """
     name = transcript_path.stem  # agent-<id>
-    meta = read_meta(transcript_path.with_name(name + ".meta.json"))
-    agent_type = meta.get("agentType")
-    description = meta.get("description")
-    actor = description or agent_type or name
-    worker = load_transcript(transcript_path, name, actor)
-    worker.agent_type = agent_type
-    worker.description = description
-    return worker, meta.get("toolUseId")
+    worker = load_transcript(transcript_path, name, name)
+    if worker.harness == CLAUDE_HARNESS:
+        meta = read_meta(transcript_path.with_name(name + ".meta.json"))
+        worker.agent_type = meta.get("agentType")
+        worker.description = meta.get("description")
+        tool_use_id = meta.get("toolUseId")
+    else:
+        tool_use_id = None
+    worker.actor = worker.description or worker.agent_type or name
+    return worker, tool_use_id
+
+
+def find_codex_spawn_call(transcripts: List[Transcript], worker: Transcript) -> Optional[Step]:
+    """The first tool call whose result names the worker's thread id.
+
+    The worker file is agent-<thread id>.jsonl, and Codex's spawn_agent output
+    holds the new thread's id, whatever the call's exact shape.
+    """
+    thread_id = worker.name[len("agent-"):]
+    if not thread_id:
+        return None
+    for transcript in transcripts:
+        if transcript is worker:
+            continue
+        for step in transcript.steps:
+            if step.kind == "tool_call" and step.result is not None and thread_id in step.result.text:
+                return step
+    return None
 
 
 def sort_key_by_time(transcript: Transcript):
@@ -400,7 +618,10 @@ def load_session(session_dir: Path) -> Session:
             if step.kind == "tool_call" and step.tool_use_id:
                 calls_by_id[step.tool_use_id] = step
     for worker, tool_use_id in zip(workers, worker_tool_use_ids):
-        call = calls_by_id.get(tool_use_id)
+        if worker.harness == CODEX_HARNESS:
+            call = find_codex_spawn_call([main] + workers, worker)
+        else:
+            call = calls_by_id.get(tool_use_id)
         if call is not None:
             call.worker = worker
             worker.parent_step = call
@@ -588,6 +809,22 @@ def task_cost(task: Task) -> Optional[float]:
     return sum(costs) if costs else None
 
 
+def session_cost_text(session: Session) -> str:
+    # Codex rollouts hold tokens but no cost.
+    if session.main.cost_usd is None and session.main.harness == CODEX_HARNESS:
+        return "unknown"
+    return format_cost(session.main.cost_usd)
+
+
+def task_cost_text(task: Task) -> str:
+    cost = task_cost(task)
+    if not any(session_cost_text(session) == "unknown" for session in task.sessions):
+        return format_cost(cost)
+    if cost is None:
+        return "unknown"
+    return f"{format_cost(cost)} + unknown (Codex sessions)"
+
+
 def tokens_line(transcripts: List[Transcript]) -> str:
     input_tokens = sum(t.input_tokens for t in transcripts)
     output_tokens = sum(t.output_tokens for t in transcripts)
@@ -690,7 +927,7 @@ def render_overview(task: Task, generated: str) -> str:
         card("Errors", str(sum(t.errors for t in transcripts))),
         card("Thinking", thinking_text(transcripts)),
         card("Tokens", f"{total_tokens:,}"),
-        card("Cost", format_cost(task_cost(task))),
+        card("Cost", task_cost_text(task)),
         card("Duration", format_duration(task_duration(task))),
         card("Skipped records", str(task.skipped)),
         f'<div class="card wide"><div class="label">Tokens</div>'
@@ -809,8 +1046,9 @@ def render_session(session: Session) -> str:
     transcripts = session_transcripts(session)
     header = (
         f'<div class="panel">'
+        f"<div>harness: {escape(main.harness)} · model: {escape(models_text([main]))}</div>"
         f"<div>first timestamp: {escape(main.first_timestamp or 'n/a')} · "
-        f"workers: {len(session.workers)} · cost: {escape(format_cost(main.cost_usd))}</div>"
+        f"workers: {len(session.workers)} · cost: {escape(session_cost_text(session))}</div>"
         f'<div class="meta">session (orchestrator and workers): {totals_line(transcripts, session_duration(session))}</div>'
         f'<div class="meta">orchestrator only: {totals_line([main], seconds_between(main.first_timestamp, main.last_timestamp))}</div>'
         f"</div>"

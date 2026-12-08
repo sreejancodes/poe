@@ -229,9 +229,9 @@ class ScanFilesTest(TempDirTest):
         ])
         self.assertTrue(run_json(["changed", root, "--areas", "sub"])["full"])
 
-    def test_greenfield_ignores_readme_license_and_claude_md(self):
+    def test_greenfield_ignores_readme_license_and_instruction_files(self):
         root = self.copy_fixture("greenfield")
-        for name in ("LICENSE", "CHANGELOG.md", "CLAUDE.md", ".gitignore", "a.py", "b.py", "c.py"):
+        for name in ("LICENSE", "CHANGELOG.md", "CLAUDE.md", "AGENTS.md", ".gitignore", "a.py", "b.py", "c.py"):
             (root / name).write_text("x\n")
         self.assertTrue(run_json(["scan", root])["greenfield"])
         (root / "d.py").write_text("x\n")
@@ -245,8 +245,8 @@ class WriteTest(TempDirTest):
         return path
 
     def test_create(self):
-        target = self.temp / "CLAUDE.md"
-        result = run_json(["write", target, self.write_content("Hello index.\n\n\n")])
+        target = self.temp / "AGENTS.md"
+        result = run_json(["write", self.temp, self.write_content("Hello index.\n\n\n")])
         expected_hash = sha12("Hello index.\n")
         self.assertEqual(result, {"file": target.as_posix(), "action": "created", "hash": expected_hash})
         self.assertEqual(
@@ -255,8 +255,8 @@ class WriteTest(TempDirTest):
         )
 
     def test_create_needs_parent_dir(self):
-        target = self.temp / "missing" / "CLAUDE.md"
-        code, _, stderr = run_main(["write", target, self.write_content("x")])
+        target = self.temp / "missing" / "AGENTS.md"
+        code, _, stderr = run_main(["write", target.parent, self.write_content("x")])
         self.assertEqual(code, 1)
         self.assertIn("error", json.loads(stderr))
         self.assertFalse(target.parent.exists())
@@ -265,7 +265,7 @@ class WriteTest(TempDirTest):
         for prior, separator in (("User text.\n", "\n"), ("User text.", "\n\n"), ("User text.\n\n", "")):
             target = self.temp / "CLAUDE.md"
             target.write_bytes(prior.encode())
-            result = run_json(["write", target, self.write_content("Index.")])
+            result = run_json(["write", self.temp, self.write_content("Index.")])
             self.assertEqual(result["action"], "appended")
             after = target.read_bytes().decode()
             self.assertTrue(after.startswith(prior + separator + "<!-- poe:index start hash="), after)
@@ -277,7 +277,7 @@ class WriteTest(TempDirTest):
         before = target.read_bytes()
         start = before.index(b"<!-- poe:index start")
         end = before.index(b"<!-- poe:index end -->") + len(b"<!-- poe:index end -->")
-        result = run_json(["write", target, self.write_content("New index text.\nSecond line.\n")])
+        result = run_json(["write", target.parent, self.write_content("New index text.\nSecond line.\n")])
         self.assertEqual(result["action"], "replaced")
 
         after = target.read_bytes()
@@ -289,7 +289,7 @@ class WriteTest(TempDirTest):
 
     def test_stored_hash_matches_recompute(self):
         target = self.copy_fixture("existing") / "CLAUDE.md"
-        result = run_json(["write", target, self.write_content("Some text.\n")])
+        result = run_json(["write", target.parent, self.write_content("Some text.\n")])
         block = poe_index.find_block(target.read_text())
         self.assertEqual(block["hash"], result["hash"])
         self.assertEqual(block["hash"], sha12(block["inner"]))
@@ -299,19 +299,19 @@ class WriteTest(TempDirTest):
         target = self.copy_fixture("existing") / "CLAUDE.md"
         content = self.write_content("Stable text.\n")
         sha = self.git_commits(1)[0]
-        first = run_json(["write", target, content, "--commit", sha])
+        first = run_json(["write", target.parent, content, "--commit", sha])
         bytes_after_first = target.read_bytes()
         mtime_after_first = target.stat().st_mtime_ns
-        second = run_json(["write", target, content, "--commit", sha])
+        second = run_json(["write", target.parent, content, "--commit", sha])
         self.assertEqual(second["action"], "unchanged")
         self.assertEqual(second["hash"], first["hash"])
         self.assertEqual(target.read_bytes(), bytes_after_first)
         self.assertEqual(target.stat().st_mtime_ns, mtime_after_first)
 
     def test_commit_line_is_first_content_line_and_not_hashed(self):
-        target = self.temp / "CLAUDE.md"
+        target = self.temp / "AGENTS.md"
         sha = self.git_commits(1)[0]
-        result = run_json(["write", target, self.write_content("Body.\n"), "--commit", sha])
+        result = run_json(["write", self.temp, self.write_content("Body.\n"), "--commit", sha])
         inner = f"<!-- poe:index commit={sha} -->\nBody.\n"
         self.assertEqual(result["hash"], sha12("Body.\n"))
         self.assertEqual(
@@ -322,7 +322,7 @@ class WriteTest(TempDirTest):
     def test_block_without_hash_is_replaced(self):
         target = self.temp / "CLAUDE.md"
         target.write_text("Top.\n<!-- poe:index start -->\nHand made.\n<!-- poe:index end -->\nBottom.\n")
-        result = run_json(["write", target, self.write_content("Hand made.\n")])
+        result = run_json(["write", self.temp, self.write_content("Hand made.\n")])
         self.assertEqual(result["action"], "replaced")
         self.assertEqual(
             target.read_text(),
@@ -340,31 +340,31 @@ class WriteTest(TempDirTest):
             "two ends": start + "a\n" + end + end,
             "end before start": end + "a\n" + start,
         }
-        fixture = self.copy_fixture("existing") / "CLAUDE.broken.md"
+        fixture_text = (FIXTURES / "existing" / "CLAUDE.broken.md").read_text()
         content = self.write_content("New.\n")
         for case, text in broken_texts.items():
-            with self.subTest(case=case):
-                target = fixture
-                if text is not None:
-                    target = self.temp / "broken.md"
-                    target.write_text(text)
-                before = target.read_bytes()
-                code, stdout, stderr = run_main(["write", target, content])
-                self.assertEqual(code, 1)
-                self.assertEqual(stdout, "")
-                self.assertIn("error", json.loads(stderr))
-                self.assertEqual(target.read_bytes(), before)
+            for name in ("CLAUDE.md", "AGENTS.md"):
+                with self.subTest(case=case, name=name):
+                    target = self.temp / name
+                    target.write_text(fixture_text if text is None else text)
+                    before = target.read_bytes()
+                    code, stdout, stderr = run_main(["write", self.temp, content])
+                    self.assertEqual(code, 1)
+                    self.assertEqual(stdout, "")
+                    self.assertIn(target.as_posix(), json.loads(stderr)["error"])
+                    self.assertEqual(target.read_bytes(), before)
+                    target.unlink()
 
     def test_commit_outside_git_is_an_error(self):
-        target = self.temp / "CLAUDE.md"
-        code, _, stderr = run_main(["write", target, self.write_content("Body.\n"), "--commit", "HEAD"])
+        target = self.temp / "AGENTS.md"
+        code, _, stderr = run_main(["write", self.temp, self.write_content("Body.\n"), "--commit", "HEAD"])
         self.assertEqual(code, 1)
         self.assertIn("error", json.loads(stderr))
         self.assertFalse(target.exists())
 
     def test_content_with_markers_is_refused(self):
-        target = self.temp / "CLAUDE.md"
-        code, _, stderr = run_main(["write", target, self.write_content("a\n<!-- poe:index end -->\n")])
+        target = self.temp / "AGENTS.md"
+        code, _, stderr = run_main(["write", self.temp, self.write_content("a\n<!-- poe:index end -->\n")])
         self.assertEqual(code, 1)
         self.assertIn("error", json.loads(stderr))
         self.assertFalse(target.exists())
@@ -393,10 +393,10 @@ class WriteCommitOnlyTest(TempDirTest):
         self.assertEqual(poe_index.block_hash("Body.\n"), sha12("Body.\n"))
 
     def test_clean_block_stays_clean(self):
-        target = self.temp / "CLAUDE.md"
+        target = self.temp / "AGENTS.md"
         content = self.write_content("Body.\n")
-        first = run_json(["write", target, content, "--commit", self.shas[0]])
-        second = run_json(["write", target, content, "--commit", self.shas[1]])
+        first = run_json(["write", self.temp, content, "--commit", self.shas[0]])
+        second = run_json(["write", self.temp, content, "--commit", self.shas[1]])
         self.assertEqual(second["action"], "replaced")
         self.assertEqual(second["hash"], first["hash"])
         self.assertEqual(
@@ -407,12 +407,12 @@ class WriteCommitOnlyTest(TempDirTest):
         self.assertEqual(self.root_block_status(self.temp), "clean")
 
     def test_hand_edited_block_stays_edited(self):
-        target = self.temp / "CLAUDE.md"
-        first = run_json(["write", target, self.write_content("Body.\n"), "--commit", self.shas[0]])
+        target = self.temp / "AGENTS.md"
+        first = run_json(["write", self.temp, self.write_content("Body.\n"), "--commit", self.shas[0]])
         target.write_text(target.read_text().replace("Body.", "Body, edited by hand."))
         self.assertEqual(self.root_block_status(self.temp), "edited")
 
-        result = run_json(["write", target, self.write_content("Body, edited by hand.\n"), "--commit", self.shas[1]])
+        result = run_json(["write", self.temp, self.write_content("Body, edited by hand.\n"), "--commit", self.shas[1]])
         self.assertEqual(result["action"], "replaced")
         self.assertEqual(result["hash"], first["hash"])  # the stored hash, not the new content's
         text = target.read_text()
@@ -423,7 +423,7 @@ class WriteCommitOnlyTest(TempDirTest):
     def test_block_without_hash_keeps_no_hash(self):
         target = self.temp / "CLAUDE.md"
         target.write_text("Top.\n<!-- poe:index start -->\nHand made.\n<!-- poe:index end -->\nBottom.\n")
-        result = run_json(["write", target, self.write_content("Hand made.\n"), "--commit", self.shas[2]])
+        result = run_json(["write", self.temp, self.write_content("Hand made.\n"), "--commit", self.shas[2]])
         self.assertEqual(result["action"], "replaced")
         self.assertIsNone(result["hash"])  # no hash stored in the start marker
         self.assertEqual(
@@ -434,28 +434,117 @@ class WriteCommitOnlyTest(TempDirTest):
         self.assertEqual(self.root_block_status(self.temp), "edited")
 
     def test_commit_revision_is_stored_as_full_sha(self):
-        target = self.temp / "CLAUDE.md"
-        run_json(["write", target, self.write_content("Body.\n"), "--commit", "HEAD"])
+        target = self.temp / "AGENTS.md"
+        run_json(["write", self.temp, self.write_content("Body.\n"), "--commit", "HEAD"])
         self.assertIn(f"<!-- poe:index commit={self.shas[2]} -->\n", target.read_text())
-        run_json(["write", target, self.write_content("Body.\n"), "--commit", self.shas[0][:7]])
+        run_json(["write", self.temp, self.write_content("Body.\n"), "--commit", self.shas[0][:7]])
         self.assertIn(f"<!-- poe:index commit={self.shas[0]} -->\n", target.read_text())
 
     def test_unresolvable_commit_is_an_error_and_file_unchanged(self):
         target = self.temp / "CLAUDE.md"
         target.write_text("User text.\n")
         for revision in ("no-such-ref", "0" * 40):
-            code, stdout, stderr = run_main(["write", target, self.write_content("Body.\n"), "--commit", revision])
+            code, stdout, stderr = run_main(["write", self.temp, self.write_content("Body.\n"), "--commit", revision])
             self.assertEqual(code, 1)
             self.assertEqual(stdout, "")
             self.assertIn("error", json.loads(stderr))
             self.assertEqual(target.read_text(), "User text.\n")
 
     def test_changed_content_with_commit_rehashes(self):
-        target = self.temp / "CLAUDE.md"
-        run_json(["write", target, self.write_content("Old.\n"), "--commit", self.shas[0]])
-        result = run_json(["write", target, self.write_content("New.\n"), "--commit", self.shas[1]])
+        target = self.temp / "AGENTS.md"
+        run_json(["write", self.temp, self.write_content("Old.\n"), "--commit", self.shas[0]])
+        result = run_json(["write", self.temp, self.write_content("New.\n"), "--commit", self.shas[1]])
         self.assertEqual(result["hash"], sha12("New.\n"))
         self.assertTrue(target.read_text().startswith(f"<!-- poe:index start hash={sha12('New.' + chr(10))} -->"))
+
+
+class IndexFileTest(TempDirTest):
+    """write picks the dir's index file: block holder > CLAUDE.md > AGENTS.md > new AGENTS.md."""
+
+    BLOCK = "<!-- poe:index start hash=000000000000 -->\nOld.\n<!-- poe:index end -->\n"
+
+    def write(self, text="New.\n"):
+        content = self.temp / "content.md"
+        content.write_text(text)
+        return run_json(["write", self.root, content])
+
+    def setUp(self):
+        super().setUp()
+        self.root = self.temp / "project"
+        self.root.mkdir()
+        self.claude_md = self.root / "CLAUDE.md"
+        self.agents_md = self.root / "AGENTS.md"
+
+    def test_neither_file_creates_agents_md(self):
+        result = self.write()
+        self.assertEqual((result["file"], result["action"]), (self.agents_md.as_posix(), "created"))
+        self.assertFalse(self.claude_md.exists())
+
+    def test_only_claude_md_is_used(self):
+        self.claude_md.write_text("User text.\n")
+        result = self.write()
+        self.assertEqual((result["file"], result["action"]), (self.claude_md.as_posix(), "appended"))
+        self.assertFalse(self.agents_md.exists())
+
+    def test_only_agents_md_is_used(self):
+        self.agents_md.write_text("User text.\n")
+        result = self.write()
+        self.assertEqual((result["file"], result["action"]), (self.agents_md.as_posix(), "appended"))
+        self.assertFalse(self.claude_md.exists())
+
+    def test_block_in_claude_md_beside_agents_md(self):
+        self.claude_md.write_text("User.\n" + self.BLOCK)
+        self.agents_md.write_text("Agents user text.\n")
+        result = self.write()
+        self.assertEqual((result["file"], result["action"]), (self.claude_md.as_posix(), "replaced"))
+        self.assertEqual(self.agents_md.read_text(), "Agents user text.\n")
+
+    def test_both_files_without_block_use_claude_md(self):
+        self.claude_md.write_text("Claude user text.\n")
+        self.agents_md.write_text("Agents user text.\n")
+        result = self.write()
+        self.assertEqual((result["file"], result["action"]), (self.claude_md.as_posix(), "appended"))
+        self.assertEqual(self.agents_md.read_text(), "Agents user text.\n")
+
+    def test_block_in_agents_md_beside_claude_md(self):
+        self.claude_md.write_text("Claude user text.\n")
+        self.agents_md.write_text("User.\n" + self.BLOCK)
+        result = self.write()
+        self.assertEqual((result["file"], result["action"]), (self.agents_md.as_posix(), "replaced"))
+        self.assertIn("New.\n<!-- poe:index end -->", self.agents_md.read_text())
+        self.assertEqual(self.claude_md.read_text(), "Claude user text.\n")
+
+    def test_path_that_is_not_a_dir_is_an_error(self):
+        self.claude_md.write_text("User text.\n")
+        content = self.temp / "content.md"
+        content.write_text("New.\n")
+        code, stdout, stderr = run_main(["write", self.claude_md, content])
+        self.assertEqual((code, stdout), (1, ""))
+        self.assertIn("not a directory", json.loads(stderr)["error"])
+        self.assertEqual(self.claude_md.read_text(), "User text.\n")
+
+    def test_changed_reads_block_from_agents_md_and_reports_agents_md_orphans(self):
+        (self.root / "src").mkdir()
+        (self.root / "src" / "CLAUDE.md").write_text("Area user text.\n")
+        (self.root / "src" / "AGENTS.md").write_text(clean_block_with_commit("Area.\n", "abc123"))
+        (self.root / "old").mkdir()
+        (self.root / "old" / "AGENTS.md").write_text(self.BLOCK)
+        self.claude_md.write_text(self.BLOCK)
+        self.agents_md.write_text(self.BLOCK)  # beside a CLAUDE.md block: CLAUDE.md wins
+        result = run_json(["changed", self.root, "--areas", "src"])
+        self.assertEqual(result["root"]["index_file"], "CLAUDE.md")
+        self.assertEqual(result["areas"][0]["index_file"], "src/AGENTS.md")
+        self.assertEqual(result["areas"][0]["block"], "clean")
+        self.assertEqual(result["orphan_blocks"], ["AGENTS.md", "old/AGENTS.md"])
+
+    @unittest.skipIf(os.name != "posix", "needs symlinks")
+    def test_agents_md_linked_to_claude_md_is_not_an_orphan(self):
+        self.claude_md.write_text("User.\n" + self.BLOCK)
+        self.agents_md.symlink_to("CLAUDE.md")
+        result = self.write()
+        self.assertEqual((result["file"], result["action"]), (self.claude_md.as_posix(), "replaced"))
+        self.assertTrue(self.agents_md.is_symlink())
+        self.assertEqual(run_json(["changed", self.root, "--areas"])["orphan_blocks"], [])
 
 
 class TraceTest(unittest.TestCase):
@@ -603,8 +692,7 @@ class ChangedTest(TempDirTest):
     def write_block(self, rel_dir, text, commit=None):
         content = self.temp / "content.md"
         content.write_text(text)
-        target = self.root / rel_dir / "CLAUDE.md" if rel_dir else self.root / "CLAUDE.md"
-        argv = ["write", target, content] + (["--commit", commit] if commit else [])
+        argv = ["write", self.root / rel_dir, content] + (["--commit", commit] if commit else [])
         return run_json(argv)
 
     def index(self, areas=None):
@@ -624,11 +712,11 @@ class ChangedTest(TempDirTest):
         self.assertTrue(result["full"])
         self.assertIsNone(result["recorded"])
         self.assertEqual(result["head"], self.head())
-        self.assertEqual(result["root"], {"claude_md": "CLAUDE.md", "changed": True, "block": "none"})
+        self.assertEqual(result["root"], {"index_file": "AGENTS.md", "changed": True, "block": "none"})
         self.assertEqual(result["areas"], [
-            {"path": "src", "claude_md": "src/CLAUDE.md", "changed": True, "block": "none"},
-            {"path": "src/io", "claude_md": "src/io/CLAUDE.md", "changed": True, "block": "none"},
-            {"path": "tests", "claude_md": "tests/CLAUDE.md", "changed": True, "block": "none"},
+            {"path": "src", "index_file": "src/AGENTS.md", "changed": True, "block": "none"},
+            {"path": "src/io", "index_file": "src/io/AGENTS.md", "changed": True, "block": "none"},
+            {"path": "tests", "index_file": "tests/AGENTS.md", "changed": True, "block": "none"},
         ])
         self.assertEqual(result["orphan_blocks"], [])
 
@@ -637,11 +725,11 @@ class ChangedTest(TempDirTest):
         result = self.changed()
         self.assertFalse(result["full"])
         self.assertEqual(result["recorded"], self.head())
-        self.assertEqual(result["root"], {"claude_md": "CLAUDE.md", "changed": False, "block": "clean"})
+        self.assertEqual(result["root"], {"index_file": "AGENTS.md", "changed": False, "block": "clean"})
         self.assertEqual(self.changed_areas(result), [])
         self.assertEqual({area["block"] for area in result["areas"]}, {"clean"})
 
-        self.commit_all("add index")  # committing the CLAUDE.md files changes nothing either
+        self.commit_all("add index")  # committing the index files changes nothing either
         result = self.changed()
         self.assertFalse(result["root"]["changed"])
         self.assertEqual(self.changed_areas(result), [])
@@ -684,16 +772,16 @@ class ChangedTest(TempDirTest):
 
     def test_hand_edit_inside_block_is_edited_not_changed(self):
         self.index()
-        claude_md = self.root / "src" / "CLAUDE.md"
-        claude_md.write_text(claude_md.read_text().replace("Area src.", "Area src, see core.py."))
+        index_file = self.root / "src" / "AGENTS.md"
+        index_file.write_text(index_file.read_text().replace("Area src.", "Area src, see core.py."))
         result = self.changed()
-        self.assertEqual(result["areas"][0], {"path": "src", "claude_md": "src/CLAUDE.md", "changed": False,
+        self.assertEqual(result["areas"][0], {"path": "src", "index_file": "src/AGENTS.md", "changed": False,
                                               "block": "edited"})
         self.assertFalse(result["root"]["changed"])
 
     def test_block_without_hash_is_edited(self):
         self.index()
-        (self.root / "tests" / "CLAUDE.md").write_text("<!-- poe:index start -->\nTests.\n<!-- poe:index end -->\n")
+        (self.root / "tests" / "AGENTS.md").write_text("<!-- poe:index start -->\nTests.\n<!-- poe:index end -->\n")
         self.assertEqual(self.changed()["areas"][2]["block"], "edited")
 
     def test_orphan_block_reported_and_does_not_mark_root(self):
@@ -701,13 +789,13 @@ class ChangedTest(TempDirTest):
         self.commit_all("old area")
         self.index()
         result = self.changed()
-        self.assertEqual(result["orphan_blocks"], ["data/CLAUDE.md"])
+        self.assertEqual(result["orphan_blocks"], ["data/AGENTS.md"])
         self.assertFalse(result["root"]["changed"])
         self.assertEqual(self.changed_areas(result), [])
 
     def test_broken_markers_are_an_error(self):
         self.index()
-        (self.root / "src" / "CLAUDE.md").write_text("<!-- poe:index start -->\nno end\n")
+        (self.root / "src" / "AGENTS.md").write_text("<!-- poe:index start -->\nno end\n")
         code, stdout, stderr = run_main(["changed", self.root, "--areas"] + self.AREAS)
         self.assertEqual(code, 1)
         self.assertEqual(stdout, "")
@@ -715,7 +803,7 @@ class ChangedTest(TempDirTest):
 
     def test_unknown_recorded_commit_is_full(self):
         self.index()
-        (self.root / "CLAUDE.md").write_text(clean_block_with_commit("Root.\n", "0" * 40))
+        (self.root / "AGENTS.md").write_text(clean_block_with_commit("Root.\n", "0" * 40))
         result = self.changed()
         self.assertTrue(result["full"])
         self.assertEqual(result["recorded"], "0" * 40)
@@ -731,9 +819,9 @@ class ChangedNoGitTest(TempDirTest):
         self.assertTrue(result["full"])
         self.assertIsNone(result["head"])
         self.assertEqual(result["recorded"], "abc123")
-        self.assertEqual(result["root"], {"claude_md": "CLAUDE.md", "changed": True, "block": "clean"})
+        self.assertEqual(result["root"], {"index_file": "CLAUDE.md", "changed": True, "block": "clean"})
         self.assertEqual(result["areas"], [
-            {"path": "src", "claude_md": "src/CLAUDE.md", "changed": True, "block": "none"},
+            {"path": "src", "index_file": "src/AGENTS.md", "changed": True, "block": "none"},
         ])
 
     def test_empty_area_list_is_allowed(self):

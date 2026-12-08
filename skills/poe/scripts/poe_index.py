@@ -5,7 +5,7 @@ Usage:
   python3 poe_index.py scan <root> [--max-files 20] [--max-lines 3000] [--exclude P]...
   python3 poe_index.py trace <root> [--exclude P]...
   python3 poe_index.py changed <root> --areas A [A ...] [--exclude P]...
-  python3 poe_index.py write <file> <content-file> [--commit <sha>]
+  python3 poe_index.py write <dir> <content-file> [--commit <sha>]
 
 Every subcommand prints JSON to stdout (indent 2, sorted lists, paths relative
 to the root with `/`). On an error it prints {"error": "..."} to stderr, exits
@@ -13,14 +13,16 @@ to the root with `/`). On an error it prints {"error": "..."} to stderr, exits
 
 scan lists the project's files with sizes and line counts, proposes areas
 (directories too big to read whole) and flags a greenfield project. write puts
-a marker block into a CLAUDE.md file:
+a marker block into the dir's index file:
 
   <!-- poe:index start hash=<12 hex> -->
   <content>
   <!-- poe:index end -->
 
 creating the file, appending the block, or replacing only the existing block;
-text outside the block is never changed. The hash is the first 12 hex digits
+text outside the block is never changed. The index file of a dir is the one of
+CLAUDE.md / AGENTS.md that holds the poe block, else an existing CLAUDE.md,
+else an existing AGENTS.md, else a new AGENTS.md; write reports its path. The hash is the first 12 hex digits
 of the sha256 of the text between the marker lines, the commit line excluded.
 `--commit` takes any commit-ish (HEAD, a short sha) and stores its full sha,
 resolved by git in the file's directory. A `--commit` write whose content
@@ -34,8 +36,9 @@ string literal; non-literal paths are listed as unresolved calls and data or
 image files no literal names are listed with writer "untraced". changed
 reports, for the root and each given area, whether files changed since the
 commit recorded in the root block and whether its block was hand-edited
-(stored hash missing or not matching); CLAUDE.md files holding poe blocks
-outside the root and areas are listed as orphan blocks.
+(stored hash missing or not matching); CLAUDE.md / AGENTS.md files holding
+poe blocks that are not the index file of the root or an area are listed as
+orphan blocks.
 
 Files are listed with `git ls-files` (tracked plus untracked-not-ignored) in a
 git work tree, else by walking the directory. Both drop the IGNORED_DIRS below
@@ -74,7 +77,7 @@ BINARY_SNIFF_BYTES = 8192
 
 # Basenames that do not count when deciding whether a project is greenfield.
 GREENFIELD_IGNORED_PREFIXES = ("README", "LICENSE", "CHANGELOG")
-GREENFIELD_IGNORED_NAMES = {"CLAUDE.md", ".gitignore", ".gitattributes"}
+GREENFIELD_IGNORED_NAMES = {"CLAUDE.md", "AGENTS.md", ".gitignore", ".gitattributes"}
 GREENFIELD_MAX_FILES = 3
 
 START_MARKER_RE = re.compile(r"^\s*<!-- poe:index start(?: hash=(\S+))?\s*-->\s*$")
@@ -82,6 +85,11 @@ END_MARKER_RE = re.compile(r"^\s*<!-- poe:index end\s*-->\s*$")
 COMMIT_LINE = "<!-- poe:index commit={sha} -->\n"
 COMMIT_LINE_RE = re.compile(r"^\s*<!-- poe:index commit=(\S+)\s*-->\s*$")
 END_MARKER = "<!-- poe:index end -->"
+
+# Instruction file names that can hold a poe block, in order of preference
+# when a dir has both and neither (or both) holds a block.
+INDEX_FILE_NAMES = ("CLAUDE.md", "AGENTS.md")
+NEW_INDEX_FILE_NAME = "AGENTS.md"  # created where a dir has neither
 
 
 class PoeIndexError(Exception):
@@ -318,7 +326,7 @@ def block_hash(inner_text: str) -> str:
 
 
 def find_block(text: str) -> Optional[Dict]:
-    """Locate the poe block in a CLAUDE.md text.
+    """Locate the poe block in an index file text.
 
     Returns None when there are no markers, else a dict with `start` (offset of
     the start marker line), `inner_start` (offset just after the start marker
@@ -359,6 +367,27 @@ def find_block(text: str) -> Optional[Dict]:
     }
 
 
+def holds_block(path: Path) -> bool:
+    """Whether a file holds poe markers (broken markers count, so write and
+    changed report the error on that file)."""
+    try:
+        return find_block(read_text(path)) is not None
+    except PoeIndexError:
+        return True
+
+
+def index_file_name(directory: Path) -> str:
+    """Name of the dir's index file: the file holding the poe block, else an
+    existing CLAUDE.md, else an existing AGENTS.md, else AGENTS.md (new)."""
+    existing = [name for name in INDEX_FILE_NAMES if (directory / name).is_file()]
+    for name in existing:
+        if holds_block(directory / name):
+            return name
+    if existing:
+        return existing[0]
+    return NEW_INDEX_FILE_NAME
+
+
 def build_inner(content: str, commit: Optional[str]) -> str:
     """Normalised block content, with the commit line first when given."""
     inner = content.rstrip("\r\n") + "\n"
@@ -393,13 +422,14 @@ def resolve_commit(directory: Path, revision: str) -> str:
     return output.strip()
 
 
-def write_block(file_path: Path, content_path: Path, commit: Optional[str]) -> Dict:
+def write_block(directory: Path, content_path: Path, commit: Optional[str]) -> Dict:
     if not content_path.is_file():
         raise PoeIndexError(f"content file not found: {content_path}")
-    if not file_path.parent.is_dir():
-        raise PoeIndexError(f"parent directory not found: {file_path.parent}")
+    if not directory.is_dir():
+        raise PoeIndexError(f"not a directory: {directory}")
+    file_path = directory / index_file_name(directory)
     if commit:
-        commit = resolve_commit(file_path.parent, commit)
+        commit = resolve_commit(directory, commit)
     inner = build_inner(read_text(content_path), commit)
     block = build_block(inner)
     result = {"file": file_path.as_posix(), "action": "", "hash": block_hash(inner)}
@@ -410,7 +440,10 @@ def write_block(file_path: Path, content_path: Path, commit: Optional[str]) -> D
         return result
 
     text = read_text(file_path)
-    existing = find_block(text)
+    try:
+        existing = find_block(text)
+    except PoeIndexError as error:
+        raise PoeIndexError(f"{file_path.as_posix()}: {error}")
     if existing is None:
         if text == "" or text.endswith("\n\n"):
             separator = ""
@@ -656,12 +689,21 @@ def trace(root: Path, excludes: List[str]) -> Dict:
 # changed
 
 
-def block_status(root: Path, claude_md: str) -> Tuple[str, Optional[Dict]]:
-    """("none" | "clean" | "edited", the block or None) for a CLAUDE.md path."""
-    path = root / claude_md
+def index_file_path(root: Path, directory: str) -> str:
+    """Root-relative path of a dir's index file ("" is the root)."""
+    name = index_file_name(root / directory)
+    return posixpath.join(directory, name) if directory else name
+
+
+def block_status(root: Path, index_file: str) -> Tuple[str, Optional[Dict]]:
+    """("none" | "clean" | "edited", the block or None) for an index file path."""
+    path = root / index_file
     if not path.is_file():
         return "none", None
-    block = find_block(read_text(path))
+    try:
+        block = find_block(read_text(path))
+    except PoeIndexError as error:
+        raise PoeIndexError(f"{index_file}: {error}")
     if block is None:
         return "none", None
     if block["hash"] is None or block["hash"] != block_hash(block["inner"]):
@@ -704,15 +746,17 @@ def deepest_area(path: str, areas: List[str]) -> str:
 
 
 def find_orphan_blocks(root: Path, paths: List[str], index_files: List[str]) -> List[str]:
-    """CLAUDE.md files outside the root and areas that hold poe markers."""
+    """CLAUDE.md / AGENTS.md files holding poe markers that are not the index
+    file of the root or an area (nor a link to one)."""
+    index_targets = {os.path.realpath(root / path) for path in index_files}
     orphans = []
     for path in paths:
-        if posixpath.basename(path) != "CLAUDE.md" or path in index_files:
+        if posixpath.basename(path) not in INDEX_FILE_NAMES or path in index_files:
             continue
+        if os.path.realpath(root / path) in index_targets:
+            continue  # e.g. AGENTS.md linked to the CLAUDE.md that holds the block
         try:
-            has_block = find_block(read_text(root / path)) is not None
-        except PoeIndexError:
-            has_block = True  # broken markers are still a poe block
+            has_block = holds_block(root / path)
         except (UnicodeDecodeError, OSError):
             has_block = False
         if has_block:
@@ -724,8 +768,9 @@ def changed(root: Path, area_args: List[str], excludes: List[str]) -> Dict:
     areas = sorted({normalise_exclude(area) for area in area_args})
     if "" in areas or "." in areas:
         raise PoeIndexError("the root is not an area; list only subdirectories")
-    root_status, root_block = block_status(root, "CLAUDE.md")
-    area_files = {area: area + "/CLAUDE.md" for area in areas}
+    root_file = index_file_path(root, "")
+    root_status, root_block = block_status(root, root_file)
+    area_files = {area: index_file_path(root, area) for area in areas}
     area_status = {area: block_status(root, area_files[area])[0] for area in areas}
 
     in_git = is_git_work_tree(root)
@@ -741,7 +786,7 @@ def changed(root: Path, area_args: List[str], excludes: List[str]) -> Dict:
     if full:
         changed_areas.update(areas)
     else:
-        index_files = set(area_files.values()) | {"CLAUDE.md"}
+        index_files = set(area_files.values()) | {root_file}
         for path in changed_files(root, recorded, excludes):
             if path in index_files:
                 continue  # index blocks are tracked by their hash, not by git
@@ -760,12 +805,12 @@ def changed(root: Path, area_args: List[str], excludes: List[str]) -> Dict:
         "recorded": recorded,
         "head": head,
         "full": full,
-        "root": {"claude_md": "CLAUDE.md", "changed": root_changed, "block": root_status},
+        "root": {"index_file": root_file, "changed": root_changed, "block": root_status},
         "areas": [
-            {"path": area, "claude_md": area_files[area], "changed": area in changed_areas, "block": area_status[area]}
+            {"path": area, "index_file": area_files[area], "changed": area in changed_areas, "block": area_status[area]}
             for area in areas
         ],
-        "orphan_blocks": find_orphan_blocks(root, paths, list(area_files.values()) + ["CLAUDE.md"]),
+        "orphan_blocks": find_orphan_blocks(root, paths, list(area_files.values()) + [root_file]),
     }
 
 
@@ -803,8 +848,8 @@ def build_parser() -> argparse.ArgumentParser:
     changed_parser.add_argument("--areas", nargs="*", required=True)
     changed_parser.add_argument("--exclude", action="append", default=[])
 
-    write_parser = subparsers.add_parser("write", help="create, append or replace the poe block in a file")
-    write_parser.add_argument("file")
+    write_parser = subparsers.add_parser("write", help="create, append or replace the poe block in a dir's index file")
+    write_parser.add_argument("dir")
     write_parser.add_argument("content_file")
     write_parser.add_argument("--commit")
     return parser
@@ -824,7 +869,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             root = require_root(args.root)
             print_json(changed(root, args.areas, root_excludes(args.root, root, args.exclude)))
         elif args.command == "write":
-            print_json(write_block(Path(args.file), Path(args.content_file), args.commit))
+            print_json(write_block(Path(args.dir), Path(args.content_file), args.commit))
     except (PoeIndexError, OSError, UnicodeDecodeError) as error:
         print(json.dumps({"error": str(error)}), file=sys.stderr)
         return 1

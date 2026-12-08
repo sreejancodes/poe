@@ -1,0 +1,12 @@
+{
+  "name": "poe-tools",
+  "interface": { "displayName": "poe tools" },
+  "plugins": [
+    {
+      "name": "poe",
+      "source": { "source": "local", "path": "./" },
+      "policy": { "installation": "AVAILABLE", "authentication": "ON_INSTALL" },
+      "category": "Productivity"
+    }
+  ]
+}
