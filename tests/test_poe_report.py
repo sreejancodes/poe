@@ -2,6 +2,7 @@ import contextlib
 import html
 import io
 import re
+import shutil
 import sys
 import tempfile
 import unittest
@@ -316,6 +317,163 @@ class RenderFixtureReportTest(unittest.TestCase):
     def test_error_rows_marked(self):
         result = find_call(self.task.sessions[0].main, "toolu_error_1").result
         self.assertIn(f'class="step kind-tool_result error" id="{result.anchor}"', self.report)
+
+
+CODEX_TASK = REPO_ROOT / "tests" / "fixtures" / "poe" / "codex-task"
+CODEX_SESSION_ID = "11111111-1111-4111-8111-111111111111"
+CODEX_WORKER_NAME = "agent-22222222-2222-4222-8222-222222222222"
+
+
+class LoadCodexTaskTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.task = poe_report.load_task(CODEX_TASK)
+        cls.session = cls.task.sessions[0]
+        cls.main = cls.session.main
+        cls.worker = cls.session.workers[0]
+
+    def test_detected_as_codex(self):
+        self.assertEqual(self.session.session_id, CODEX_SESSION_ID)
+        self.assertEqual(self.main.harness, "Codex CLI")
+        self.assertEqual(self.worker.harness, "Codex CLI")
+        self.assertEqual(len(self.session.workers), 1)
+
+    def test_steps_mapped(self):
+        self.assertEqual(
+            [step.kind for step in self.main.steps],
+            ["user", "system", "thinking", "narration"]
+            + ["tool_call", "tool_result"] * 3
+            + ["assistant"],
+        )
+        self.assertEqual(self.main.steps[0].text, "run phase 1")
+        self.assertEqual(self.main.steps[1].text, "synthetic developer note")
+        self.assertEqual(self.main.steps[2].text, "Plan the phase.")
+        self.assertEqual(self.main.steps[-1].text, "Phase 1 done.")
+        self.assertEqual(
+            [step.kind for step in self.worker.steps],
+            ["user", "thinking", "tool_call", "tool_result", "assistant"],
+        )
+
+    def test_tool_calls_paired_with_outputs(self):
+        call = find_call(self.main, "call_1")
+        self.assertEqual(call.tool_name, "exec_command")
+        self.assertEqual(call.text, '{\n  "cmd": "ls"\n}')
+        self.assertEqual(call.result.text, "README.md\n")
+        self.assertEqual(call.result.tool_name, "exec_command")
+        custom = find_call(self.main, "call_3")
+        self.assertEqual(custom.tool_name, "exec")
+        self.assertEqual(custom.result.text, "README.md\n[input_image block]")
+        self.assertEqual(self.main.tool_calls, 3)
+        self.assertEqual(self.worker.tool_calls, 1)
+
+    def test_thinking_counts(self):
+        self.assertEqual((self.main.thinking_recorded, self.main.thinking_blocks), (1, 1))
+        # The worker's reasoning has only encrypted content.
+        self.assertEqual((self.worker.thinking_recorded, self.worker.thinking_blocks), (0, 1))
+        self.assertEqual(self.worker.steps[1].text, "")
+
+    def test_token_counts_from_last_total(self):
+        # Last total: input 1200 (cached 800, cache write 100), output 150.
+        self.assertEqual(self.main.input_tokens, 300)
+        self.assertEqual(self.main.output_tokens, 150)
+        self.assertEqual(self.main.cache_read_tokens, 800)
+        self.assertEqual(self.main.cache_creation_tokens, 100)
+        self.assertEqual((self.worker.input_tokens, self.worker.output_tokens,
+                          self.worker.cache_read_tokens, self.worker.cache_creation_tokens), (200, 40, 100, 0))
+
+    def test_models_and_cost(self):
+        self.assertEqual(self.main.models, {"gpt-x"})
+        self.assertEqual(self.worker.models, {"gpt-x-mini"})
+        self.assertIsNone(self.main.cost_usd)
+
+    def test_unknown_records_skipped_and_counted(self):
+        # mystery_record, future_item and the malformed line; world_state,
+        # token_usage_record and other event_msg types are ignored, not counted.
+        self.assertEqual(self.main.skipped, 3)
+        self.assertEqual(self.worker.skipped, 0)
+        self.assertEqual(self.task.skipped, 3)
+
+    def test_worker_linked_to_spawn_call(self):
+        call = find_call(self.main, "call_2")
+        self.assertEqual(call.tool_name, "spawn_agent")
+        self.assertIs(call.worker, self.worker)
+        self.assertIs(self.worker.parent_step, call)
+        self.assertEqual(self.worker.name, CODEX_WORKER_NAME)
+        self.assertEqual(self.worker.agent_type, "phase-worker")
+        self.assertEqual(self.worker.description, "phase_1a")
+        self.assertEqual(self.worker.actor, "phase_1a")
+
+    def test_spawn_source_keys_matched_ignoring_case(self):
+        transcript = poe_report.Transcript(name="agent-x", actor="agent-x")
+        builder = poe_report.CodexTimelineBuilder(transcript)
+        builder.read_session_source(
+            {"subAgent": {"threadSpawn": {"parentThreadId": "p", "agentRole": "phase-worker", "agentNickname": "Lin"}}}
+        )
+        self.assertEqual(transcript.agent_type, "phase-worker")
+        self.assertEqual(transcript.description, "Lin")
+
+    def test_claude_transcript_not_detected_as_codex(self):
+        task = poe_report.load_task(FIXTURE_TASK)
+        self.assertEqual(task.sessions[0].main.harness, "Claude Code")
+        self.assertEqual(task.sessions[0].workers[0].harness, "Claude Code")
+
+
+class RenderCodexReportTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.task = poe_report.load_task(CODEX_TASK)
+        cls.report = poe_report.render_report(cls.task, generated="2026-01-02 00:00 UTC")
+        cls.ids = set(re.findall(r'id="([^"]+)"', cls.report))
+
+    def test_header_shows_harness_model_and_unknown_cost(self):
+        self.assertIn("<div>harness: Codex CLI · model: gpt-x</div>", self.report)
+        self.assertIn("cost: unknown", self.report)
+        overview = section(self.report, "overview")
+        self.assertIn('<div class="label">Cost</div><div class="value">unknown</div>', overview)
+
+    def test_session_meta_private_fields_absent(self):
+        self.assertNotIn("SYNTHETIC-ACCOUNT-ID", self.report)
+        self.assertNotIn("SYNTHETIC-BASE-INSTRUCTIONS", self.report)
+        self.assertNotIn("creator_", self.report)
+
+    def test_escaped_and_links_resolve(self):
+        self.assertNotIn("<script", self.report)
+        self.assertIn("&lt;script&gt;alert(3)&lt;/script&gt;", self.report)
+        for anchor in re.findall(r'href="#([^"]+)"', self.report):
+            self.assertIn(anchor, self.ids)
+        self.assertIn(f'href="#transcript-{CODEX_WORKER_NAME}"', self.report)
+
+
+class MixedHarnessTaskTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        temp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(temp.cleanup)
+        cls.task_dir = Path(temp.name) / "mixed-task"
+        for fixture in (FIXTURE_TASK, CODEX_TASK):
+            shutil.copytree(fixture / "logs", cls.task_dir / "logs", dirs_exist_ok=True)
+        cls.task = poe_report.load_task(cls.task_dir)
+        cls.report = poe_report.render_report(cls.task, generated="2026-01-02 00:00 UTC")
+
+    def test_both_sessions_loaded(self):
+        harnesses = {session.session_id: session.main.harness for session in self.task.sessions}
+        self.assertEqual(harnesses, {SESSION_ID: "Claude Code", CODEX_SESSION_ID: "Codex CLI"})
+        self.assertEqual(self.task.skipped, 5)
+
+    def test_both_sessions_rendered_with_harness_and_model(self):
+        self.assertIn(f"<h2>Session {SESSION_ID}</h2>", self.report)
+        self.assertIn(f"<h2>Session {CODEX_SESSION_ID}</h2>", self.report)
+        self.assertIn("<div>harness: Claude Code · model: fake-model-1</div>", self.report)
+        self.assertIn("<div>harness: Codex CLI · model: gpt-x</div>", self.report)
+        overview = section(self.report, "overview")
+        self.assertIn('<div class="label">Cost</div><div class="value">$0.1234 + unknown (Codex sessions)</div>',
+                      overview)
+
+    def test_main_writes_report(self):
+        code, stdout, _ = run_main([str(self.task_dir)])
+        self.assertEqual(code, 0)
+        self.assertTrue((self.task_dir / "report.html").is_file())
+        self.assertEqual(stdout.strip(), str(self.task_dir / "report.html"))
 
 
 class CollapsibleTextTest(unittest.TestCase):

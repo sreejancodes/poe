@@ -36,7 +36,8 @@ Adapted from the `grilling` and `domain-modeling` skills by Matt Pocock: https:/
   - Prefix every `question`: `Q<k> of ~<N>: `. `~` always shown. `header` unchanged.
   - After each answer, re-estimate N (asked + still open); show the new N on the next question. k +1 per question, never resets within a run; new run after `/clear` restarts at Q1.
   - Final "Matches your understanding?" confirm: no prefix, not counted.
-- Ask it with `AskUserQuestion`, one question per call. Never batch questions.
+- Ask it with the question dialog (SKILL.md Harness), one question per call. Never batch questions.
+  - Claude: `AskUserQuestion`. Codex: `request_user_input`, one item in `questions[]` (add an `id`), ≤3 options, no `multiSelect`/`preview`.
   - `question`: terse, self-contained (the dialog may be all the user sees); include any finding it depends on.
   - `header`: decision label, ≤12 chars.
   - Options: 2–4 concrete, mutually exclusive answers. Recommended first, label ends `(Recommended)`, `description` = short why. Other options' `description` = trade-off.
@@ -94,6 +95,6 @@ Nothing settled lives only in the chat; `/clear` then `grill <plan-path>` must r
 
 ## Finish
 
-- Frontier empty → summarize understanding in ≤5 bullets as plain text, then `AskUserQuestion` "Matches your understanding?": `Yes, write the plan (Recommended)` / `Needs correction`.
+- Frontier empty → summarize understanding in ≤5 bullets as plain text, then the question dialog "Matches your understanding?": `Yes, write the plan (Recommended)` / `Needs correction`.
 - Correction → ask what in plain text; re-ask the affected decisions, one at a time.
 - Confirmed → grilling done; continue Grill mode in SKILL.md.
